@@ -40,11 +40,25 @@ pub fn get_or_create_tls_certs(tls_dir: &Path, hostname: &str) -> Result<TlsConf
     dn.push(DnType::CommonName, format!("ClipSync ({hostname})"));
     params.distinguished_name = dn;
 
-    params.subject_alt_names = vec![
-        SanType::DnsName(hostname.to_string().try_into()?),
+    let mut sans = vec![
         SanType::DnsName("localhost".to_string().try_into()?),
         SanType::IpAddress(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1))),
+        SanType::IpAddress(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)),
     ];
+    if let Ok(dns) = hostname.to_string().try_into() {
+        sans.push(SanType::DnsName(dns));
+    }
+    let local_dns = format!("{}.local", hostname.trim_end_matches(".local"));
+    if let Ok(dns) = local_dns.try_into() {
+        sans.push(SanType::DnsName(dns));
+    }
+    // Include all detected LAN and VPN/Tailscale IPs in SANs
+    for host in crate::network::candidate_hosts(None) {
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            sans.push(SanType::IpAddress(ip));
+        }
+    }
+    params.subject_alt_names = sans;
 
     let key_pair = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
     let cert = params.self_signed(&key_pair)?;

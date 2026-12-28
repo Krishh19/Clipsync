@@ -1,6 +1,7 @@
 /// Data model and parser for clipsync://pair?... QR payloads
 class PairQrPayload {
   final String host;
+  final List<String> hosts;
   final int port;
   final String token;
   final String fingerprint;
@@ -11,12 +12,26 @@ class PairQrPayload {
 
   const PairQrPayload({
     required this.host,
+    this.hosts = const [],
     required this.port,
     required this.token,
     required this.fingerprint,
     required this.serverDeviceId,
     required this.serverName,
   });
+
+  /// Deduplicated candidate host list: primary host followed by all alternate LAN/VPN/custom hosts.
+  List<String> get allHosts {
+    final seen = <String>{};
+    final result = <String>[];
+    for (final h in [host, ...hosts]) {
+      final t = h.trim();
+      if (t.isNotEmpty && seen.add(t)) {
+        result.add(t);
+      }
+    }
+    return result;
+  }
 
   /// Parses a raw clipsync://pair URI into [PairQrPayload].
   /// Returns null if URI is malformed, scheme is wrong, required query parameters
@@ -55,10 +70,22 @@ class PairQrPayload {
         return null; // Not a valid 64-character SHA-256 hex string
       }
 
+      final rawHosts = q['hosts'];
+      final parsedHosts = <String>[];
+      if (rawHosts != null && rawHosts.isNotEmpty) {
+        for (final entry in rawHosts.split(',')) {
+          final t = entry.trim();
+          if (t.isNotEmpty && !parsedHosts.contains(t)) {
+            parsedHosts.add(t);
+          }
+        }
+      }
+
       final name = Uri.decodeComponent(rawName);
 
       return PairQrPayload(
         host: host,
+        hosts: parsedHosts,
         port: port,
         token: token,
         fingerprint: normalizedFp,
@@ -71,24 +98,34 @@ class PairQrPayload {
   }
 
   String toUriString() {
-    return 'clipsync://pair?host=$host&port=$port&token=$token&fp=$fingerprint&id=$serverDeviceId&name=${Uri.encodeComponent(serverName)}';
+    final hostsParam =
+        hosts.isNotEmpty ? '&hosts=${Uri.encodeComponent(hosts.join(','))}' : '';
+    return 'clipsync://pair?host=${Uri.encodeComponent(host)}&port=$port&token=$token&fp=$fingerprint&id=$serverDeviceId&name=${Uri.encodeComponent(serverName)}$hostsParam';
   }
 
   @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is PairQrPayload &&
-          runtimeType == other.runtimeType &&
-          host == other.host &&
-          port == other.port &&
-          token == other.token &&
-          fingerprint == other.fingerprint &&
-          serverDeviceId == other.serverDeviceId &&
-          serverName == other.serverName;
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    if (other is! PairQrPayload || runtimeType != other.runtimeType) return false;
+    if (host != other.host ||
+        port != other.port ||
+        token != other.token ||
+        fingerprint != other.fingerprint ||
+        serverDeviceId != other.serverDeviceId ||
+        serverName != other.serverName ||
+        hosts.length != other.hosts.length) {
+      return false;
+    }
+    for (int i = 0; i < hosts.length; i++) {
+      if (hosts[i] != other.hosts[i]) return false;
+    }
+    return true;
+  }
 
   @override
   int get hashCode =>
       host.hashCode ^
+      Object.hashAll(hosts) ^
       port.hashCode ^
       token.hashCode ^
       fingerprint.hashCode ^

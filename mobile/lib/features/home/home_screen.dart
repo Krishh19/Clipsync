@@ -8,6 +8,8 @@ import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/models.dart';
+import '../../core/resolver.dart';
+import '../../data/app_services.dart';
 import '../../data/db.dart';
 import '../../data/secure_store.dart';
 import '../../services/events_service.dart';
@@ -43,34 +45,52 @@ class _HomeScreenState extends State<HomeScreen> {
   late final TransferService _transferService;
   late final AppDatabase _db;
   late final EventsService _eventsService;
+  late final bool _ownsEventsService;
   StreamSubscription<List<Transfer>>? _dbSubscription;
   StreamSubscription<List<TransferItem>>? _queueSubscription;
+  StreamSubscription<List<DownloadProgress>>? _downloadsSubscription;
   StreamSubscription<bool>? _wsSubscription;
 
   final TextEditingController _textController = TextEditingController();
   List<TransferItem> _recentTransfers = [];
+  List<DownloadProgress> _activeDownloads = [];
   List<Transfer> _persistedTransfers = [];
   String _connectionStatus = 'Offline';
   String _pcName = 'Not Paired';
+  String? _pcHost;
   bool _isWsLive = false;
+  bool _isReconnecting = false;
 
   @override
   void initState() {
     super.initState();
-    _secureStore = widget.secureStore ?? SecureStore();
-    _db = widget.database ?? AppDatabase();
+    _secureStore = widget.secureStore ?? AppServices.secureStore;
+    _db = widget.database ?? AppServices.database;
     _transferService = widget.transferService ??
-        TransferService(secureStore: _secureStore, database: _db);
+        (widget.secureStore == null && widget.database == null
+            ? AppServices.transferService
+            : TransferService(secureStore: _secureStore, database: _db));
+    _ownsEventsService = widget.eventsService != null;
     _eventsService = widget.eventsService ??
-        EventsService(secureStore: _secureStore, database: _db);
+        (widget.secureStore == null && widget.database == null
+            ? AppServices.eventsService
+            : EventsService(secureStore: _secureStore, database: _db));
 
-    _initNotificationsAndEvents();
+    _initNotifications();
     _loadPcInfo();
 
     _queueSubscription = _transferService.queueStream.listen((items) {
       if (mounted) {
         setState(() {
-          _recentTransfers = List.from(items);
+          _recentTransfers = items;
+        });
+      }
+    });
+
+    _downloadsSubscription = _eventsService.downloadsStream.listen((downloads) {
+      if (mounted) {
+        setState(() {
+          _activeDownloads = downloads;
         });
       }
     });
@@ -96,7 +116,7 @@ class _HomeScreenState extends State<HomeScreen> {
     });
   }
 
-  Future<void> _initNotificationsAndEvents() async {
+  Future<void> _initNotifications() async {
     try {
       await NotificationsService.initialize(
         onNotificationTapped: (response) {
@@ -110,7 +130,6 @@ class _HomeScreenState extends State<HomeScreen> {
       );
       await NotificationsService.requestPermission();
     } catch (_) {}
-    await _eventsService.start();
   }
 
   void _loadPcInfo() async {
@@ -119,6 +138,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final host = await _secureStore.getPcHost();
     if (mounted) {
       setState(() {
+        _pcHost = host;
         if (name != null || host != null) {
           _pcName = name ?? host ?? 'Paired PC';
           _connectionStatus = isDev ? 'Dev Mode' : 'Connected';
@@ -133,6 +153,41 @@ class _HomeScreenState extends State<HomeScreen> {
       await _eventsService.start();
     } else if (host == null) {
       _eventsService.stop();
+    }
+  }
+
+  Future<void> _autoFindAndReconnect() async {
+    if (_isReconnecting) return;
+    setState(() => _isReconnecting = true);
+    try {
+      final targetId = await _secureStore.getPcDeviceId();
+      final fp = await _secureStore.getPcFingerprint();
+      if (targetId != null && fp != null && fp != 'dev') {
+        final hit = await PcResolver.resolvePc(
+          targetDeviceId: targetId,
+          fingerprint: fp,
+          secureStore: _secureStore,
+        );
+        if (hit != null && mounted) {
+          setState(() {
+            _pcHost = hit.host;
+            _pcName = hit.name.isNotEmpty ? hit.name : _pcName;
+          });
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Connected via ${hit.host}:${hit.port}')),
+          );
+        } else if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('PC not reachable on LAN, VPN, or custom hostname yet'),
+            ),
+          );
+        }
+      }
+      _eventsService.stop();
+      await _eventsService.start();
+    } finally {
+      if (mounted) setState(() => _isReconnecting = false);
     }
   }
 
@@ -173,8 +228,11 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   void dispose() {
-    _eventsService.stop();
+    if (_ownsEventsService) {
+      _eventsService.stop();
+    }
     _wsSubscription?.cancel();
+    _downloadsSubscription?.cancel();
     _queueSubscription?.cancel();
     _dbSubscription?.cancel();
     _textController.dispose();
@@ -194,7 +252,7 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   void _onPersistedItemTap(Transfer item) {
-    if (item.kind == 'image' && item.filePath != null && File(item.filePath!).existsSync()) {
+    if (item.kind == 'image' && item.filePath != null) {
       Navigator.push(
         context,
         MaterialPageRoute(
@@ -226,13 +284,15 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Widget _buildLeadingThumbnail(Transfer item) {
-    if (item.kind == 'image' && item.filePath != null && File(item.filePath!).existsSync()) {
+    if (item.kind == 'image' && item.filePath != null) {
       return ClipRRect(
         borderRadius: BorderRadius.circular(8),
         child: Image.file(
           File(item.filePath!),
           width: 44,
           height: 44,
+          cacheWidth: 132,
+          cacheHeight: 132,
           fit: BoxFit.cover,
           errorBuilder: (context, error, stackTrace) => _buildFallbackAvatar(item),
         ),
@@ -358,13 +418,13 @@ class _HomeScreenState extends State<HomeScreen> {
       final file = File(path);
       final size = await file.length();
 
-      // Reject files > 50 MB on client per SPEC Section 10 & 12
-      if (size > 50 * 1024 * 1024) {
+      // Reject files > 400 MB on client
+      if (size > 400 * 1024 * 1024) {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
               content: Text(
-                'File exceeds 50 MB limit (${(size / (1024 * 1024)).toStringAsFixed(1)} MB). Please select a file under 50 MB.',
+                'File exceeds 400 MB limit (${(size / (1024 * 1024)).toStringAsFixed(1)} MB). Please select a file under 400 MB.',
               ),
               backgroundColor: Colors.red,
             ),
@@ -470,10 +530,12 @@ class _HomeScreenState extends State<HomeScreen> {
     if (isPaired) {
       if (_isWsLive) {
         dotColor = Colors.green;
-        statusText = 'Live Sync Active';
+        statusText = _pcHost != null ? 'Live via $_pcHost' : 'Live Sync Active';
       } else {
         dotColor = Colors.orange;
-        statusText = 'Paired (Connecting...)';
+        statusText = _isReconnecting
+            ? 'Searching LAN & VPN...'
+            : 'Paired (Connecting...)';
       }
     }
 
@@ -487,8 +549,7 @@ class _HomeScreenState extends State<HomeScreen> {
           if (!isPaired) {
             _openPairing();
           } else if (!_isWsLive) {
-            _eventsService.stop();
-            _eventsService.start();
+            _autoFindAndReconnect();
           }
         },
         child: Padding(
@@ -537,12 +598,15 @@ class _HomeScreenState extends State<HomeScreen> {
                 )
               else if (!_isWsLive)
                 IconButton(
-                  tooltip: 'Reconnect',
-                  icon: const Icon(Icons.refresh),
-                  onPressed: () {
-                    _eventsService.stop();
-                    _eventsService.start();
-                  },
+                  tooltip: 'Auto-find & Reconnect',
+                  icon: _isReconnecting
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.refresh),
+                  onPressed: _isReconnecting ? null : _autoFindAndReconnect,
                 )
               else
                 const Icon(Icons.verified_user, color: Colors.green, size: 20),
@@ -609,7 +673,8 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Widget _buildRecentTransfers() {
     final activeQueue = _recentTransfers.where((i) => i.status == 'sending' || i.status == 'queued').toList();
-    final hasNoTransfers = activeQueue.isEmpty && _persistedTransfers.isEmpty;
+    final hasNoTransfers =
+        activeQueue.isEmpty && _activeDownloads.isEmpty && _persistedTransfers.isEmpty;
 
     if (hasNoTransfers) {
       final isConnected =
@@ -680,9 +745,36 @@ class _HomeScreenState extends State<HomeScreen> {
               subtitle: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text('Sending... ${(item.size / 1024).toStringAsFixed(1)} KB'),
+                  Text('Sending ${formatBytesCompact((item.size * item.progress).round())} / ${formatBytesCompact(item.size)}'),
                   const SizedBox(height: 4),
-                  LinearProgressIndicator(value: item.progress),
+                  LinearProgressIndicator(value: item.progress > 0 ? item.progress : null),
+                ],
+              ),
+              trailing: IconButton(
+                icon: const Icon(Icons.close, size: 18),
+                tooltip: 'Cancel',
+                onPressed: () => _transferService.cancelTransfer(item.id),
+              ),
+            ),
+          )),
+        ],
+        if (_activeDownloads.isNotEmpty) ...[
+          ..._activeDownloads.map((dl) => Card(
+            elevation: 1,
+            margin: const EdgeInsets.only(bottom: 8),
+            child: ListTile(
+              leading: const Icon(Icons.downloading, color: Colors.blue),
+              title: Text(dl.fileName, maxLines: 1, overflow: TextOverflow.ellipsis),
+              subtitle: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    dl.total > 0
+                        ? 'Downloading ${formatBytesCompact(dl.received)} / ${formatBytesCompact(dl.total)}'
+                        : 'Downloading ${formatBytesCompact(dl.received)}...',
+                  ),
+                  const SizedBox(height: 4),
+                  LinearProgressIndicator(value: dl.total > 0 ? dl.fraction : null),
                 ],
               ),
             ),
@@ -707,7 +799,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 style: const TextStyle(fontWeight: FontWeight.w500),
               ),
               subtitle: Text(
-                '${isIncoming ? '← From PC' : '→ To PC'} • ${_formatRelativeTime(item.createdAt)} • ${(item.size / 1024).toStringAsFixed(1)} KB',
+                '${isIncoming ? '← From PC' : '→ To PC'} • ${_formatRelativeTime(item.createdAt)} • ${formatBytesCompact(item.size)}',
                 style: TextStyle(
                   fontSize: 12,
                   color: Theme.of(context).colorScheme.onSurfaceVariant,

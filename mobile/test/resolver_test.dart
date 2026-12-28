@@ -114,6 +114,49 @@ void main() {
       expect(resolved.port, equals(47822));
       expect(resolved.deviceId, equals(targetId));
     });
+
+    test('Parallel host race picks working VPN/Tailscale host when LAN host is unreachable', () async {
+      final mockStorage = _MockSecureStorage();
+      final secureStore = SecureStore(storage: mockStorage);
+      await secureStore.savePairedPc(
+        pcDeviceId: targetId,
+        pcName: 'VPN-PC',
+        pcHost: '192.168.1.50', // unreachable on cellular/VPN
+        pcPort: 47821,
+        pcFingerprint: targetFp,
+        pcSecret: 'secret-token',
+        alternateHosts: ['192.168.1.50', '100.64.12.34', 'vpn-pc.tailnet.ts.net'],
+      );
+
+      Future<ServerInfo?> mockProbe(String host, int port, String fp) async {
+        if (host == '192.168.1.50') {
+          await Future.delayed(const Duration(milliseconds: 250));
+          return null;
+        }
+        if (host == '100.64.12.34') {
+          return const ServerInfo(
+            name: 'VPN-PC',
+            deviceId: targetId,
+            protocol: 1,
+            hosts: ['192.168.1.50', '100.64.12.34'],
+          );
+        }
+        return null;
+      }
+
+      final resolved = await PcResolver.resolvePc(
+        targetDeviceId: targetId,
+        fingerprint: targetFp,
+        secureStore: secureStore,
+        probeHost: mockProbe,
+        mdnsStream: ({Duration? timeout}) => const Stream.empty(),
+        stage1Timeout: const Duration(milliseconds: 300),
+      );
+
+      expect(resolved, isNotNull);
+      expect(resolved!.host, equals('100.64.12.34'));
+      expect(await secureStore.getPcHost(), equals('100.64.12.34'));
+    });
   });
 
   group('PcResolver - Stage 2 (mDNS Fallback & SecureStore Update)', () {

@@ -3,6 +3,7 @@ pub mod commands;
 pub mod config;
 pub mod discovery;
 pub mod hotkey;
+pub mod network;
 pub mod notify;
 pub mod pairing;
 pub mod server;
@@ -44,110 +45,7 @@ pub fn run() {
         Database::new_in_memory().expect("in-memory database fallback failed")
     });
 
-    // Run startup retention cleanup
-    if let Err(e) = db.clean_retention(cfg.retention_days, cfg.retention_max_items) {
-        tracing::warn!("Failed to run startup retention cleanup: {}", e);
-    }
-
     let app_state = AppState::new(cfg.clone(), db);
-
-    // Periodic daily retention cleanup
-    let periodic_state = app_state.clone();
-    tauri::async_runtime::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(86400));
-        loop {
-            interval.tick().await;
-            let (days, max_items) = {
-                let cfg = periodic_state.config.read().await;
-                (cfg.retention_days, cfg.retention_max_items)
-            };
-            if let Err(e) = periodic_state.database.clean_retention(days, max_items) {
-                tracing::warn!("Failed to run periodic retention cleanup: {}", e);
-            } else {
-                tracing::info!("Periodic retention cleanup completed");
-            }
-        }
-    });
-
-    // Start clipboard watcher thread
-    let watcher_state = app_state.clone();
-    app_state.clipboard_watcher.start(
-        app_state.last_written_clipboard.clone(),
-        move |text| {
-            let state = watcher_state.clone();
-            tauri::async_runtime::spawn(async move {
-                if state.is_paused.load(std::sync::atomic::Ordering::SeqCst) {
-                    return;
-                }
-                let auto_send = {
-                    let cfg = state.config.read().await;
-                    cfg.auto_send_clipboard
-                };
-                if !auto_send {
-                    return;
-                }
-                let has_clients = {
-                    let clients = state.ws_clients.read().await;
-                    !clients.is_empty()
-                };
-                if !has_clients {
-                    return;
-                }
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as i64;
-                let id = uuid::Uuid::new_v4().to_string();
-                let msg = server::ws::WsServerMessage::Text {
-                    id: id.clone(),
-                    kind: "text".to_string(),
-                    content: text.clone(),
-                    ts: now,
-                };
-                state.broadcast_ws_message(msg).await;
-
-                let item = storage::ItemRow {
-                    id,
-                    direction: "out".to_string(),
-                    kind: "text".to_string(),
-                    device_id: None,
-                    text: Some(text),
-                    file_path: None,
-                    file_name: None,
-                    mime: Some("text/plain".to_string()),
-                    size: None,
-                    created_at: now,
-                };
-                let _ = state.database.insert_item(&item);
-            });
-        },
-    );
-
-    // Start background Axum server (HTTPS with TLS) and register mDNS
-    let server_state = app_state.clone();
-    let port = cfg.port;
-    tauri::async_runtime::spawn(async move {
-        match server::start_server(server_state.clone(), port, true).await {
-            Ok(handle) => {
-                let (device_id, device_name, fp) = {
-                    let cfg = server_state.config.read().await;
-                    let fp = server_state.cert_fingerprint.read().await;
-                    (cfg.server_device_id.clone(), cfg.device_name.clone(), fp.clone())
-                };
-
-                if let Some(ref discovery) = *server_state.discovery {
-                    if let Err(e) = discovery.register_service(&device_id, &device_name, handle.port, &fp) {
-                        tracing::warn!("Failed to register mDNS service: {}", e);
-                    }
-                }
-                *server_state.server_handle.lock().unwrap() = Some(handle);
-            }
-            Err(e) => {
-                tracing::error!("Failed to start server: {}", e);
-            }
-        }
-    });
-
     let builder_state = app_state.clone();
     let hotkey_state = app_state.clone();
     let shortcut_plugin = tauri_plugin_global_shortcut::Builder::new()
@@ -178,9 +76,125 @@ pub fn run() {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 let _ = window.hide();
+                use tauri::Emitter;
+                let _ = window.emit("clipsync://window-hidden", ());
             }
         })
         .setup(|app| {
+            // Only runs for the primary instance (tauri_plugin_single_instance exits duplicates
+            // before setup), preventing duplicate port binds, UDP conflicts, and mDNS records.
+            let state = app.state::<std::sync::Arc<AppState>>().inner().clone();
+            state.set_app_handle(app.handle().clone());
+
+            let (retention_days, retention_max_items, port) = {
+                let cfg = state.config.blocking_read();
+                (cfg.retention_days, cfg.retention_max_items, cfg.port)
+            };
+
+            if let Err(e) = state.database.clean_retention(retention_days, retention_max_items) {
+                tracing::warn!("Failed to run startup retention cleanup: {}", e);
+            }
+            let _ = state
+                .file_manager
+                .cleanup_stale_partials(state::DEFAULT_UPLOAD_SESSION_TTL);
+
+            let cleanup_state = state.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(600));
+                let mut ticks: u64 = 0;
+                loop {
+                    interval.tick().await;
+                    cleanup_state.cleanup_transient_state().await;
+                    ticks = ticks.wrapping_add(1);
+                    if ticks % 144 == 0 {
+                        let (days, max_items) = {
+                            let cfg = cleanup_state.config.read().await;
+                            (cfg.retention_days, cfg.retention_max_items)
+                        };
+                        if let Err(e) = cleanup_state.database.clean_retention(days, max_items) {
+                            tracing::warn!("Failed to run periodic retention cleanup: {}", e);
+                        } else {
+                            tracing::info!("Periodic retention cleanup completed");
+                        }
+                    }
+                }
+            });
+
+            let watcher_state = state.clone();
+            state.clipboard_watcher.start_gated(
+                state.last_written_clipboard.clone(),
+                state.auto_send_enabled.clone(),
+                state.is_paused.clone(),
+                move |text| {
+                    let s = watcher_state.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let has_clients = {
+                            let clients = s.ws_clients.read().await;
+                            !clients.is_empty()
+                        };
+                        if !has_clients {
+                            return;
+                        }
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs() as i64;
+                        let id = uuid::Uuid::new_v4().to_string();
+                        let size = text.len() as i64;
+                        let msg = server::ws::WsServerMessage::Text {
+                            id: id.clone(),
+                            kind: "text".to_string(),
+                            content: text.clone(),
+                            ts: now,
+                        };
+                        s.broadcast_ws_message(msg).await;
+
+                        let item = storage::ItemRow {
+                            id,
+                            direction: "out".to_string(),
+                            kind: "text".to_string(),
+                            device_id: None,
+                            text: Some(text),
+                            file_path: None,
+                            file_name: None,
+                            mime: Some("text/plain".to_string()),
+                            size: Some(size),
+                            created_at: now,
+                        };
+                        let _ = s.database.insert_item(&item);
+                        s.emit_history_changed();
+                    });
+                },
+            );
+
+            let udp_state = state.clone();
+            tauri::async_runtime::spawn(async move {
+                network::run_udp_discovery_responder(udp_state).await;
+            });
+
+            let server_state = state.clone();
+            tauri::async_runtime::spawn(async move {
+                match server::start_server(server_state.clone(), port, true).await {
+                    Ok(handle) => {
+                        let (device_id, device_name, fp) = {
+                            let cfg = server_state.config.read().await;
+                            let fp = server_state.cert_fingerprint.read().await;
+                            (cfg.server_device_id.clone(), cfg.device_name.clone(), fp.clone())
+                        };
+
+                        if let Some(ref discovery) = *server_state.discovery {
+                            if let Err(e) = discovery.register_service(&device_id, &device_name, handle.port, &fp) {
+                                tracing::warn!("Failed to register mDNS service: {}", e);
+                            }
+                        }
+                        *server_state.server_handle.lock().unwrap() = Some(handle);
+                    }
+                    Err(e) => {
+                        tracing::error!("Failed to start server: {}", e);
+                    }
+                }
+            });
+
             if let Err(e) = tray::setup_tray(app.handle()) {
                 tracing::warn!("Failed to setup system tray: {}", e);
             }
@@ -209,10 +223,12 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_status,
+            get_network_endpoints,
             get_pair_qr,
             list_devices,
             revoke_device,
             get_history,
+            get_item_text,
             delete_history_item,
             clear_history,
             get_settings,
@@ -220,6 +236,7 @@ pub fn run() {
             open_folder,
             open_file,
             reveal_in_folder,
+            get_thumbnail_base64,
             read_image_base64,
             pick_file,
             get_file_info,

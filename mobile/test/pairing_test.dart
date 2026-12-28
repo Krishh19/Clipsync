@@ -209,6 +209,7 @@ void main() {
     test('toUriString generates valid round-trip URI', () {
       const payload = PairQrPayload(
         host: '192.168.1.200',
+        hosts: ['192.168.1.200', '100.64.10.20', 'bob-pc.tailnet.ts.net'],
         port: 47821,
         token: 'token123',
         fingerprint: validFp,
@@ -218,6 +219,10 @@ void main() {
       final uriString = payload.toUriString();
       final roundTrip = PairQrPayload.tryParse(uriString);
       expect(roundTrip, equals(payload));
+      expect(
+        roundTrip!.allHosts,
+        equals(['192.168.1.200', '100.64.10.20', 'bob-pc.tailnet.ts.net']),
+      );
     });
   });
 

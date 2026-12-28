@@ -1,6 +1,16 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import logoSvg from "./assets/logo.svg";
 import "./App.css";
+
+const MAX_CACHED_THUMBS = 80;
+
+interface NetworkEndpoint {
+  host: string;
+  interface: string;
+  kind: "lan" | "vpn" | "custom" | "virtual" | "ipv6" | string;
+  label: string;
+  priority: number;
+}
 
 // Interface definitions matching Rust models
 interface ServerStatus {
@@ -9,6 +19,7 @@ interface ServerStatus {
   connected_devices_count: number;
   is_running: boolean;
   is_paused?: boolean;
+  endpoints?: NetworkEndpoint[];
 }
 
 interface DeviceRow {
@@ -48,12 +59,23 @@ interface AppConfig {
   retention_max_items: number;
   device_name: string;
   server_device_id: string;
+  custom_host?: string | null;
 }
 
 interface QrData {
   url: string;
   svg: string;
   expires_in_seconds: number;
+  hosts?: string[];
+}
+
+interface TransferProgress {
+  id: string;
+  file_name: string;
+  direction: "in" | "out";
+  bytes: number;
+  total_bytes: number;
+  done: boolean;
 }
 
 interface PreviewImage {
@@ -74,7 +96,17 @@ async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Prom
   // Browser dev mock fallback
   console.log(`[Tauri Mock Invoke] ${cmd}`, args);
   if (cmd === "get_status") {
-    return { ip: "192.168.1.100", port: 47821, connected_devices_count: 1, is_running: true, is_paused: false } as T;
+    return {
+      ip: "192.168.1.100",
+      port: 47821,
+      connected_devices_count: 1,
+      is_running: true,
+      is_paused: false,
+      endpoints: [
+        { host: "192.168.1.100", interface: "Wi-Fi", kind: "lan", label: "Wi-Fi LAN", priority: 10 },
+        { host: "100.64.12.34", interface: "Tailscale", kind: "vpn", label: "Mesh VPN / Tailscale", priority: 20 },
+      ],
+    } as T;
   }
   if (cmd === "list_devices") {
     return [
@@ -92,7 +124,7 @@ async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Prom
     return {
       port: 47821,
       save_folder: "C:\\Users\\User\\Downloads\\ClipSync",
-      max_file_size_mb: 50,
+      max_file_size_mb: 400,
       copy_text_links: true,
       copy_images: true,
       copy_videos_as_files: false,
@@ -104,19 +136,28 @@ async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Prom
       retention_max_items: 500,
       device_name: "Windows PC",
       server_device_id: "pc-uuid-1234",
+      custom_host: null,
     } as T;
   }
   if (cmd === "get_pair_qr") {
     return {
-      url: "clipsync://pair?host=192.168.1.100&port=47821&token=demo",
+      url: "clipsync://pair?host=192.168.1.100&hosts=192.168.1.100,100.64.12.34&port=47821&token=demo",
       svg: `<svg viewBox="0 0 100 100" width="180" height="180"><rect width="100" height="100" fill="#2563eb"/><text x="50" y="55" fill="white" font-size="12" text-anchor="middle">QR Preview</text></svg>`,
       expires_in_seconds: 300,
+      hosts: ["192.168.1.100", "100.64.12.34"],
     } as T;
   }
-  if (cmd === "read_image_base64") {
+  if (cmd === "read_image_base64" || cmd === "get_thumbnail_base64") {
     return "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'><rect width='100' height='100' fill='%233b82f6'/><text x='50%' y='50%' fill='white' font-size='12' text-anchor='middle'>Photo</text></svg>" as T;
   }
   return {} as T;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes} B`;
 }
 
 function formatRelativeTime(timestampSec: number): string {
@@ -139,9 +180,12 @@ export default function App() {
   const [countdown, setCountdown] = useState(300);
   const [quickSendText, setQuickSendText] = useState("");
   const [message, setMessage] = useState<string | null>(null);
-  const lastTopItemIdRef = useRef<string | null>(null);
+  const [selectedQrHost, setSelectedQrHost] = useState<string>("");
+  const [activeTransfers, setActiveTransfers] = useState<Record<string, TransferProgress>>({});
+  const toastTimerRef = useRef<number | null>(null);
+  const loadedThumbsRef = useRef<Set<string>>(new Set());
 
-  // Media Viewer & Thumbnail states
+  // Media Viewer & Thumbnail states (only tiny 160x160 JPEGs cached here)
   const [thumbnails, setThumbnails] = useState<Record<string, string>>({});
   const [previewImage, setPreviewImage] = useState<PreviewImage | null>(null);
   const [zoomLevel, setZoomLevel] = useState(1);
@@ -196,50 +240,159 @@ export default function App() {
     };
   }, []);
 
-  const showToast = (msg: string) => {
+  const showToast = useCallback((msg: string) => {
     setMessage(msg);
-    setTimeout(() => setMessage(null), 3000);
-  };
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => setMessage(null), 3000);
+  }, []);
 
-  const loadData = async () => {
+  const ensureThumbnailsFor = useCallback(async (items: ItemRow[]) => {
+    const candidates = items
+      .filter((item) => item.kind === "image" && item.file_path && !loadedThumbsRef.current.has(item.id))
+      .slice(0, 12);
+    if (candidates.length === 0) return;
+
+    for (const item of candidates) {
+      loadedThumbsRef.current.add(item.id);
+      try {
+        const b64 = await tauriInvoke<string>("get_thumbnail_base64", {
+          id: item.id,
+          path: item.file_path,
+        });
+        setThumbnails((prev) => {
+          const next = { ...prev, [item.id]: b64 };
+          const keys = Object.keys(next);
+          if (keys.length > MAX_CACHED_THUMBS) {
+            const dropCount = keys.length - MAX_CACHED_THUMBS;
+            for (let i = 0; i < dropCount; i++) {
+              delete next[keys[i]];
+              loadedThumbsRef.current.delete(keys[i]);
+            }
+          }
+          return next;
+        });
+      } catch {
+        // Keep in set to avoid hammering missing files repeatedly
+      }
+    }
+  }, []);
+
+  const loadStatus = useCallback(async () => {
     try {
       const s = await tauriInvoke<ServerStatus>("get_status");
       setStatus(s);
+    } catch (e) {
+      console.error("Error loading status:", e);
+    }
+  }, []);
+
+  const loadDevices = useCallback(async () => {
+    try {
       const d = await tauriInvoke<DeviceRow[]>("list_devices");
       setDevices(d);
+    } catch (e) {
+      console.error("Error loading devices:", e);
+    }
+  }, []);
+
+  const loadHistory = useCallback(async () => {
+    try {
       const h = await tauriInvoke<ItemRow[]>("get_history", { limit: 100 });
-      if (h.length > 0) {
-        if (lastTopItemIdRef.current !== null && h[0].id !== lastTopItemIdRef.current && h[0].direction === "in") {
-          const preview = h[0].file_name || (h[0].text ? h[0].text.slice(0, 40) : "item");
-          showToast(`Received ${h[0].kind} from phone: ${preview}`);
-        }
-        lastTopItemIdRef.current = h[0].id;
-      }
       setHistory(h);
+      void ensureThumbnailsFor(h.slice(0, 10));
+    } catch (e) {
+      console.error("Error loading history:", e);
+    }
+  }, [ensureThumbnailsFor]);
+
+  const loadSettings = useCallback(async () => {
+    try {
       const cfg = await tauriInvoke<AppConfig>("get_settings");
       setSettings(cfg);
-
-      // Lazily pre-load thumbnails for visible images
-      h.forEach(async (item) => {
-        if (item.kind === "image" && item.file_path && !thumbnails[item.id]) {
-          try {
-            const b64 = await tauriInvoke<string>("read_image_base64", { path: item.file_path });
-            setThumbnails((prev) => ({ ...prev, [item.id]: b64 }));
-          } catch (_) {
-            // Ignore if image file is not on local disk
-          }
-        }
-      });
     } catch (e) {
-      console.error("Error loading data:", e);
+      console.error("Error loading settings:", e);
     }
-  };
-
-  useEffect(() => {
-    loadData();
-    const interval = setInterval(loadData, 3000);
-    return () => clearInterval(interval);
   }, []);
+
+  const loadData = useCallback(async () => {
+    await Promise.all([loadStatus(), loadDevices(), loadHistory(), loadSettings()]);
+  }, [loadStatus, loadDevices, loadHistory, loadSettings]);
+
+  // Event-driven updates (replaces 3-second polling loop!)
+  useEffect(() => {
+    void loadData();
+
+    const isTauri =
+      typeof window !== "undefined" &&
+      Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
+
+    const unlisteners: Array<() => void> = [];
+    let historyTimer: number | null = null;
+
+    if (isTauri) {
+      import("@tauri-apps/api/event")
+        .then(async ({ listen }) => {
+          unlisteners.push(
+            await listen("clipsync://state-changed", () => {
+              void loadStatus();
+              void loadSettings();
+            })
+          );
+          unlisteners.push(
+            await listen("clipsync://devices-changed", () => {
+              void loadDevices();
+              void loadStatus();
+            })
+          );
+          unlisteners.push(
+            await listen("clipsync://history-changed", () => {
+              if (historyTimer !== null) window.clearTimeout(historyTimer);
+              historyTimer = window.setTimeout(() => {
+                void loadHistory();
+              }, 120);
+            })
+          );
+          unlisteners.push(
+            await listen<{ id: string; kind: string; preview: string }>("clipsync://item-received", (ev) => {
+              showToast(`Received ${ev.payload.kind} from phone: ${ev.payload.preview}`);
+            })
+          );
+          unlisteners.push(
+            await listen<TransferProgress>("clipsync://transfer-progress", (ev) => {
+              const p = ev.payload;
+              setActiveTransfers((prev) => {
+                if (p.done) {
+                  const next = { ...prev };
+                  delete next[p.id];
+                  return next;
+                }
+                return { ...prev, [p.id]: p };
+              });
+            })
+          );
+          unlisteners.push(
+            await listen("clipsync://window-hidden", () => {
+              // Release decoded lightbox image buffer when minimized to tray
+              setPreviewImage(null);
+            })
+          );
+        })
+        .catch(() => {});
+    }
+
+    const onFocus = () => {
+      void loadStatus();
+    };
+    window.addEventListener("focus", onFocus);
+
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      if (historyTimer !== null) window.clearTimeout(historyTimer);
+      for (const fn of unlisteners) fn();
+    };
+  }, [loadData, loadDevices, loadHistory, loadSettings, loadStatus, showToast]);
 
   // Keyboard shortcut to close lightbox
   useEffect(() => {
@@ -253,14 +406,23 @@ export default function App() {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, []);
 
-  const openQrModal = async () => {
+  const openQrModal = async (preferredHost?: string) => {
     try {
-      const data = await tauriInvoke<QrData>("get_pair_qr");
+      const hostArg = preferredHost ?? (selectedQrHost || undefined);
+      const data = await tauriInvoke<QrData>(
+        "get_pair_qr",
+        hostArg ? { preferredHost: hostArg } : undefined
+      );
       setQrData(data);
+      if (hostArg) {
+        setSelectedQrHost(hostArg);
+      } else if (data.hosts && data.hosts.length > 0) {
+        setSelectedQrHost(data.hosts[0]);
+      }
       setShowManualDetails(false);
       setCountdown(data.expires_in_seconds);
       setQrModalOpen(true);
-    } catch (e) {
+    } catch {
       showToast("Failed to generate pairing QR");
     }
   };
@@ -388,11 +550,7 @@ export default function App() {
   const handleViewImage = async (item: ItemRow) => {
     if (!item.file_path) return;
     try {
-      let b64 = thumbnails[item.id];
-      if (!b64) {
-        b64 = await tauriInvoke<string>("read_image_base64", { path: item.file_path });
-        setThumbnails((prev) => ({ ...prev, [item.id]: b64 }));
-      }
+      const b64 = await tauriInvoke<string>("read_image_base64", { path: item.file_path });
       setPreviewImage({
         id: item.id,
         url: b64,
@@ -447,23 +605,48 @@ export default function App() {
     }
   };
 
-  // Filter history
-  const filteredHistory = history.filter((item) => {
-    if (filterType !== "all" && item.kind !== filterType) return false;
-    if (searchQuery.trim()) {
-      const q = searchQuery.toLowerCase();
-      const matchText = item.text?.toLowerCase().includes(q);
-      const matchFile = item.file_name?.toLowerCase().includes(q);
-      const matchPath = item.file_path?.toLowerCase().includes(q);
-      return Boolean(matchText || matchFile || matchPath);
-    }
-    return true;
-  });
+  // Memoized filter & counts (no redundant passes per keystroke or transfer chunk)
+  const { filteredHistory, imageCount, fileCount, textCount, linkCount } = useMemo(() => {
+    let img = 0;
+    let file = 0;
+    let txt = 0;
+    let lnk = 0;
+    const q = searchQuery.trim().toLowerCase();
+    const filtered: ItemRow[] = [];
 
-  const imageCount = history.filter((i) => i.kind === "image").length;
-  const fileCount = history.filter((i) => i.kind === "file" || i.kind === "video").length;
-  const textCount = history.filter((i) => i.kind === "text").length;
-  const linkCount = history.filter((i) => i.kind === "link").length;
+    for (const item of history) {
+      if (item.kind === "image") img++;
+      else if (item.kind === "file" || item.kind === "video") file++;
+      else if (item.kind === "text") txt++;
+      else if (item.kind === "link") lnk++;
+
+      if (filterType !== "all") {
+        if (filterType === "file" && (item.kind === "file" || item.kind === "video")) {
+          // include both files and videos under Files filter
+        } else if (item.kind !== filterType) {
+          continue;
+        }
+      }
+      if (q) {
+        const hit =
+          item.text?.toLowerCase().includes(q) ||
+          item.file_name?.toLowerCase().includes(q) ||
+          item.file_path?.toLowerCase().includes(q);
+        if (!hit) continue;
+      }
+      filtered.push(item);
+    }
+    return { filteredHistory: filtered, imageCount: img, fileCount: file, textCount: txt, linkCount: lnk };
+  }, [history, filterType, searchQuery]);
+
+  // Lazily load thumbnails for History tab items when browsing
+  useEffect(() => {
+    if (activeTab === "history" && filteredHistory.length > 0) {
+      void ensureThumbnailsFor(filteredHistory.slice(0, 20));
+    }
+  }, [activeTab, filteredHistory, ensureThumbnailsFor]);
+
+  const activeTransferList = useMemo(() => Object.values(activeTransfers), [activeTransfers]);
 
   return (
     <div className="app-container">
@@ -521,8 +704,24 @@ export default function App() {
                   <span className="metric-label">Receiving Status</span>
                   <span className="metric-val">{status?.is_paused ? "Paused" : "Active"}</span>
                 </div>
+                {status?.endpoints && status.endpoints.length > 0 && (
+                  <div className="endpoint-chips">
+                    {status.endpoints.slice(0, 4).map((ep) => (
+                      <button
+                        key={ep.host}
+                        className="endpoint-chip"
+                        title={`Click to copy ${ep.host}:${status.port} (${ep.interface})`}
+                        onClick={() => copyField(`${ep.host}:${status.port}`, ep.label)}
+                      >
+                        <span className={`ep-dot ep-${ep.kind}`} />
+                        <span className="ep-label">{ep.kind === "vpn" ? "VPN" : ep.kind === "custom" ? "DNS" : ep.kind === "lan" ? "LAN" : ep.kind.toUpperCase()}</span>
+                        <code>{ep.host}</code>
+                      </button>
+                    ))}
+                  </div>
+                )}
                 <div style={{ display: "flex", gap: "8px", marginTop: "12px", flexWrap: "wrap" }}>
-                  <button className="primary-btn pair-btn" style={{ flex: 1 }} onClick={openQrModal}>
+                  <button className="primary-btn pair-btn" style={{ flex: 1 }} onClick={() => openQrModal()}>
                     + Pair New Phone
                   </button>
                   <button className="btn-sm" onClick={handleTogglePause}>
@@ -589,7 +788,7 @@ export default function App() {
                 {pendingFile && (
                   <div style={{ marginTop: "10px", padding: "8px", background: "rgba(59,130,246,0.12)", borderRadius: "6px", border: "1px solid rgba(59,130,246,0.3)" }}>
                     <div style={{ fontSize: "0.85rem", fontWeight: 600 }}>Ready to send: {pendingFile.name}</div>
-                    <div style={{ fontSize: "0.75rem", color: "var(--text-secondary)" }}>{(pendingFile.size / 1024).toFixed(1)} KB</div>
+                    <div style={{ fontSize: "0.75rem", color: "var(--text-secondary)" }}>{formatBytes(pendingFile.size)}</div>
                     <div style={{ display: "flex", gap: "6px", marginTop: "6px" }}>
                       <button className="primary-btn" style={{ flex: 1, padding: "0.4rem", marginTop: 0 }} onClick={handleSendPendingFile}>
                         Confirm Send
@@ -600,6 +799,30 @@ export default function App() {
                 )}
               </div>
             </div>
+
+            {activeTransferList.length > 0 && (
+              <div className="card mt-4">
+                <h3>Active Transfers</h3>
+                <div className="transfer-progress-list">
+                  {activeTransferList.map((t) => {
+                    const pct = t.total_bytes > 0 ? Math.min(100, Math.round((t.bytes / t.total_bytes) * 100)) : 0;
+                    return (
+                      <div key={t.id} className="transfer-progress-row">
+                        <div className="transfer-progress-meta">
+                          <span className="transfer-progress-name">{t.file_name}</span>
+                          <span className="subtext">
+                            {formatBytes(t.bytes)} / {formatBytes(t.total_bytes)} ({pct}%)
+                          </span>
+                        </div>
+                        <div className="transfer-progress-track">
+                          <div className="transfer-progress-fill" style={{ width: `${pct}%` }} />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             {/* RECENT TRANSFERS CARD */}
             <div className="card mt-4">
@@ -618,7 +841,7 @@ export default function App() {
                   <div className="empty-icon">📲</div>
                   <h4>No transfers yet</h4>
                   <p>Share photos, links, or files from your paired Android phone or use &quot;Push to Phone&quot; to transfer items here.</p>
-                  <button className="primary-btn pair-btn mt-2" onClick={openQrModal}>
+                  <button className="primary-btn pair-btn mt-2" onClick={() => openQrModal()}>
                     + Pair New Phone
                   </button>
                 </div>
@@ -667,11 +890,11 @@ export default function App() {
                           <div className="rich-item-title">
                             {item.text || item.file_name || "Attachment"}
                           </div>
-                          {item.size && (
+                          {item.size ? (
                             <div className="rich-item-sub">
-                              {(item.size / 1024).toFixed(1)} KB
+                              {formatBytes(item.size)}
                             </div>
-                          )}
+                          ) : null}
                         </div>
 
                         {/* Actions */}
@@ -837,11 +1060,11 @@ export default function App() {
                           <div className="rich-item-title">
                             {item.text || item.file_name || "Attachment"}
                           </div>
-                          {item.size && (
+                          {item.size ? (
                             <div className="rich-item-sub">
-                              Size: {(item.size / 1024).toFixed(1)} KB {item.file_path && `• ${item.file_path}`}
+                              Size: {formatBytes(item.size)} {item.file_path && `• ${item.file_path}`}
                             </div>
-                          )}
+                          ) : null}
                         </div>
 
                         {/* Action Buttons */}
@@ -892,14 +1115,14 @@ export default function App() {
             <div className="card">
               <div className="card-header-flex">
                 <h3>Paired Phones</h3>
-                <button className="primary-btn" onClick={openQrModal}>+ Pair New Phone</button>
+                <button className="primary-btn" onClick={() => openQrModal()}>+ Pair New Phone</button>
               </div>
               {devices.length === 0 ? (
                 <div className="empty-state-rich">
                   <div className="empty-icon">🔒</div>
                   <h4>No paired Android devices</h4>
-                  <p>ClipSync connects directly over your local Wi-Fi with TLS certificate pinning. No account, internet relay, or cloud storage required.</p>
-                  <button className="primary-btn mt-2" onClick={openQrModal}>
+                  <p>ClipSync connects directly over your local Wi-Fi, Tailscale, or WireGuard VPN with TLS certificate pinning. No account, internet relay, or cloud storage required.</p>
+                  <button className="primary-btn mt-2" onClick={() => openQrModal()}>
                     + Pair Your Android Phone Now
                   </button>
                 </div>
@@ -962,12 +1185,28 @@ export default function App() {
               </div>
 
               <div className="setting-group">
-                <label>Max File Size (MB)</label>
+                <label>Max File Size (MB) — supports up to 400+ MB resumable transfers</label>
                 <input
                   type="number"
                   className="input-text"
                   value={settings.max_file_size_mb}
                   onChange={(e) => setSettings({ ...settings, max_file_size_mb: Number(e.target.value) })}
+                />
+              </div>
+
+              <div className="setting-group">
+                <label>Custom Hostname / MagicDNS / VPN IP (Optional)</label>
+                <input
+                  type="text"
+                  className="input-text"
+                  placeholder="e.g. my-pc.tailnet.ts.net or 100.64.x.x"
+                  value={settings.custom_host ?? ""}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      custom_host: e.target.value.trim() ? e.target.value.trim() : null,
+                    })
+                  }
                 />
               </div>
 
@@ -1036,7 +1275,11 @@ export default function App() {
               </div>
               <div className="help-section">
                 <h4>📲 Android Share Sheet</h4>
-                <p>In any Android app (Chrome, Photos, WhatsApp), tap Share and choose <strong>&quot;Send to PC&quot;</strong> to push files up to 50 MB directly into your PC&apos;s Downloads\ClipSync folder.</p>
+                <p>In any Android app (Chrome, Photos, WhatsApp), tap Share and choose <strong>&quot;Send to PC&quot;</strong> to push files up to 400 MB directly into your PC&apos;s Downloads\ClipSync folder with automatic chunked resume.</p>
+              </div>
+              <div className="help-section">
+                <h4>🌐 Different DNS or VPN (Tailscale / WireGuard / ZeroTier)</h4>
+                <p>ClipSync embeds all detected LAN and mesh-VPN (`100.64.x.x`) addresses directly into the pairing QR and probes them in parallel — no mDNS or local DNS required. You can also set a MagicDNS/DDNS hostname in Settings.</p>
               </div>
               <div className="help-section">
                 <h4>🔒 End-to-End Local Security</h4>
@@ -1054,7 +1297,20 @@ export default function App() {
           <div className="modal-backdrop" onClick={() => setQrModalOpen(false)}>
             <div className="modal-card" style={{ maxWidth: "430px" }} onClick={(e) => e.stopPropagation()}>
               <h3>Pair New Phone</h3>
-              <p className="subtext">Scan this QR code with the ClipSync app on your phone</p>
+              <p className="subtext">Scan this QR code with ClipSync on your phone (embeds all LAN &amp; VPN addresses for auto-connect)</p>
+              {qrData.hosts && qrData.hosts.length > 1 && (
+                <div className="filter-pills" style={{ justifyContent: "center", marginTop: "0.6rem" }}>
+                  {qrData.hosts.map((h) => (
+                    <button
+                      key={h}
+                      className={`filter-pill ${selectedQrHost === h ? "active" : ""}`}
+                      onClick={() => openQrModal(h)}
+                    >
+                      {h}
+                    </button>
+                  ))}
+                </div>
+              )}
               <div className="qr-box" dangerouslySetInnerHTML={{ __html: qrData.svg }} />
               <div className="countdown">Expires in {countdown}s</div>
 
@@ -1109,7 +1365,7 @@ export default function App() {
             <div>
               <div className="lightbox-title">{previewImage.fileName}</div>
               <div className="lightbox-meta">
-                {previewImage.size ? `${(previewImage.size / 1024).toFixed(1)} KB • ` : ""}
+                {previewImage.size ? `${formatBytes(previewImage.size)} • ` : ""}
                 {previewImage.date ? new Date(previewImage.date * 1000).toLocaleString() : ""}
               </div>
             </div>

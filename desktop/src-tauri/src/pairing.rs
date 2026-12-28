@@ -70,21 +70,48 @@ impl PairingManager {
         server_id: &str,
         server_name: &str,
     ) -> Option<PairQrData> {
+        self.get_qr_data_multi(host, &[], port, cert_fp, server_id, server_name)
+            .await
+    }
+
+    pub async fn get_qr_data_multi(
+        &self,
+        host: &str,
+        alternate_hosts: &[String],
+        port: u16,
+        cert_fp: &str,
+        server_id: &str,
+        server_name: &str,
+    ) -> Option<PairQrData> {
         let token = self.create_token().await;
+        let mut hosts_list = vec![host.to_string()];
+        for h in alternate_hosts {
+            let trimmed = h.trim();
+            if !trimmed.is_empty() && !hosts_list.iter().any(|existing| existing == trimmed) {
+                hosts_list.push(trimmed.to_string());
+            }
+        }
+        let hosts_param = if hosts_list.len() > 1 {
+            format!("&hosts={}", urlencoding_encode(&hosts_list.join(",")))
+        } else {
+            String::new()
+        };
+
         let url = format!(
-            "clipsync://pair?host={}&port={}&token={}&fp={}&id={}&name={}",
-            host,
+            "clipsync://pair?host={}&port={}&token={}&fp={}&id={}&name={}{}",
+            urlencoding_encode(host),
             port,
             token,
             cert_fp,
             server_id,
-            urlencoding_encode(server_name)
+            urlencoding_encode(server_name),
+            hosts_param
         );
 
         let qr = QrCode::new(url.as_bytes()).ok()?;
         let svg = qr
             .render::<svg::Color>()
-            .min_dimensions(200, 200)
+            .min_dimensions(220, 220)
             .build();
 
         Some(PairQrData {

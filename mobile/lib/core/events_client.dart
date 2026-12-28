@@ -12,15 +12,17 @@ typedef WebSocketChannelFactory = WebSocketChannel Function(
   dynamic customClient,
 });
 
-/// WebSocket client that connects to PC /events with certificate pinning and auto-reconnect
+/// WebSocket client that connects to PC /events with certificate pinning,
+/// auto-reconnect backoff, and optional host re-resolution across DNS/VPN/IP changes.
 class EventsClient {
-  final String host;
-  final int port;
+  String host;
+  int port;
   final String fingerprint;
   final String secret;
   final void Function(WsEvent event)? onEvent;
   final void Function(Object error)? onError;
   final void Function(bool connected)? onConnectionChanged;
+  final Future<({String host, int port})?> Function()? onResolveNeeded;
   final WebSocketChannelFactory? channelFactory;
 
   WebSocketChannel? _channel;
@@ -28,6 +30,7 @@ class EventsClient {
   Timer? _reconnectTimer;
   bool _disposed = false;
   int _backoffSeconds = 1;
+  int _consecutiveFailures = 0;
 
   EventsClient({
     required this.host,
@@ -37,6 +40,7 @@ class EventsClient {
     this.onEvent,
     this.onError,
     this.onConnectionChanged,
+    this.onResolveNeeded,
     this.channelFactory,
   });
 
@@ -51,8 +55,13 @@ class EventsClient {
     _reconnectTimer?.cancel();
 
     try {
-      final customHttpClient = PinnedClient.createHttpClient(fingerprint);
-      final uri = Uri.parse('wss://$host:$port/api/v1/events');
+      final customHttpClient = PinnedClient.createHttpClient(
+        fingerprint,
+        connectionTimeout: const Duration(seconds: 6),
+      );
+      final formattedHost =
+          host.contains(':') && !host.startsWith('[') ? '[$host]' : host;
+      final uri = Uri.parse('wss://$formattedHost:$port/api/v1/events');
 
       final channel = channelFactory != null
           ? channelFactory!(
@@ -67,11 +76,14 @@ class EventsClient {
             );
 
       _channel = channel;
+      // Prevent web_socket_channel 3.x from surfacing async connection failures
+      // on `ready` as unhandled Dart errors; stream onError/onDone handle reconnect.
+      unawaited(channel.ready.catchError((_) {}));
 
       _subscription = channel.stream.listen(
         (data) {
-          // Reset backoff on successful communication
           _backoffSeconds = 1;
+          _consecutiveFailures = 0;
           onConnectionChanged?.call(true);
           _handleMessage(data);
         },
@@ -116,11 +128,24 @@ class EventsClient {
     _subscription = null;
     _channel = null;
 
+    _consecutiveFailures++;
     final delay = Duration(seconds: _backoffSeconds);
     _backoffSeconds = calculateNextBackoff(_backoffSeconds);
 
     _reconnectTimer?.cancel();
-    _reconnectTimer = Timer(delay, () {
+    _reconnectTimer = Timer(delay, () async {
+      if (_disposed) return;
+      // After 2 failed attempts, race alternate LAN/VPN/custom hosts + mDNS + UDP
+      if (_consecutiveFailures >= 2 && onResolveNeeded != null) {
+        try {
+          final updated = await onResolveNeeded!();
+          if (updated != null && !_disposed) {
+            host = updated.host;
+            port = updated.port;
+            _backoffSeconds = 1;
+          }
+        } catch (_) {}
+      }
       if (!_disposed) {
         connect();
       }
@@ -129,6 +154,7 @@ class EventsClient {
 
   void resetBackoff() {
     _backoffSeconds = 1;
+    _consecutiveFailures = 0;
   }
 
   void dispose() {

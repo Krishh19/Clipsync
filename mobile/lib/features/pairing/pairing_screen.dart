@@ -2,7 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 
 import '../../core/pairing_models.dart';
-import '../../data/secure_store.dart';
+import '../../data/app_services.dart';
 import '../../services/pairing_service.dart';
 
 class PairingScreen extends StatefulWidget {
@@ -32,7 +32,7 @@ class _PairingScreenState extends State<PairingScreen> {
   void initState() {
     super.initState();
     _pairingService = widget.pairingService ??
-        PairingService(secureStore: SecureStore());
+        PairingService(secureStore: AppServices.secureStore);
   }
 
   @override

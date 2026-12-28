@@ -81,6 +81,11 @@ fn test_private_ip_filter_and_rate_limiter() {
     assert!(RateLimiter::is_private_ip(&IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
     assert!(RateLimiter::is_private_ip(&IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1))));
     assert!(RateLimiter::is_private_ip(&IpAddr::V4(Ipv4Addr::new(169, 254, 1, 1))));
+    // Mesh VPN CGNAT 100.64.0.0/10 (Tailscale/ZeroTier/NetBird)
+    assert!(RateLimiter::is_private_ip(&IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))));
+    // IPv4-mapped IPv6
+    assert!(RateLimiter::is_private_ip(&"::ffff:192.168.1.10".parse::<IpAddr>().unwrap()));
+    assert!(!RateLimiter::is_private_ip(&"::ffff:8.8.8.8".parse::<IpAddr>().unwrap()));
 
     // Public IP rejected
     assert!(!RateLimiter::is_private_ip(&IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));

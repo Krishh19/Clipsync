@@ -118,6 +118,7 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                   child: Image.file(
                     file,
                     fit: BoxFit.contain,
+                    cacheWidth: 1600,
                     errorBuilder: (context, error, stackTrace) => _buildErrorState('Could not render image file'),
                   ),
                 )

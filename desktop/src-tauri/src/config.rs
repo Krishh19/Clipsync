@@ -19,6 +19,8 @@ pub struct AppConfig {
     pub retention_max_items: u32,
     pub device_name: String,
     pub server_device_id: String,
+    #[serde(default)]
+    pub custom_host: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -32,7 +34,7 @@ impl Default for AppConfig {
         Self {
             port: 47821,
             save_folder,
-            max_file_size_mb: 50,
+            max_file_size_mb: 400,
             copy_text_links: true,
             copy_images: true,
             copy_videos_as_files: false,
@@ -44,6 +46,7 @@ impl Default for AppConfig {
             retention_max_items: 500,
             device_name,
             server_device_id: Uuid::new_v4().to_string(),
+            custom_host: None,
         }
     }
 }

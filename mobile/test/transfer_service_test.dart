@@ -152,18 +152,13 @@ void main() {
       );
     });
 
-    test('sendFile rejects file > 50 MB before sending', () async {
+    test('sendFile rejects file > 400 MB before sending', () async {
       final client = ApiClient(dio: Dio());
-      // Create a temporary file and mock or set its length > 50 MB
       final tempDir = Directory.systemTemp.createTempSync('clipsync_test_');
       final testFile = File('${tempDir.path}/large.dat');
-      // Create a file with sparse/dummy or simulated length check
-      // For testing, write 100 bytes first
       testFile.writeAsBytesSync(List.filled(100, 0));
 
-      // File under limit should not throw size ArgumentError (though network might fail)
-      // Now test with file > 50 MB:
-      final fakeLargeFile = _FakeLargeFile(testFile.path, 50 * 1024 * 1024 + 1);
+      final fakeLargeFile = _FakeLargeFile(testFile.path, 400 * 1024 * 1024 + 1);
 
       expect(
         () => client.sendFile(file: fakeLargeFile, fileName: 'large.dat'),

@@ -32,6 +32,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(state) = app.try_state::<std::sync::Arc<crate::state::AppState>>() {
                     let was_paused = state.is_paused.fetch_xor(true, std::sync::atomic::Ordering::SeqCst);
                     let new_state = !was_paused;
+                    state.emit_state_changed();
                     info!("Toggled pause receiving from tray: is_paused={}", new_state);
                 }
             }
@@ -52,7 +53,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                             let cfg = state.config.read().await;
                             cfg.save_folder.clone()
                         };
-                        let _ = crate::commands::open_folder(folder);
+                        let _ = crate::commands::open_folder(folder).await;
                     });
                 }
             }

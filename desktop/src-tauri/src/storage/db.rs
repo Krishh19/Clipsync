@@ -57,6 +57,12 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         conn.execute_batch(
             r#"
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA cache_size = -4000;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA busy_timeout = 3000;
+
             CREATE TABLE IF NOT EXISTS devices (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -66,6 +72,8 @@ impl Database {
                 last_seen INTEGER NOT NULL,
                 revoked INTEGER DEFAULT 0
             );
+
+            CREATE INDEX IF NOT EXISTS idx_devices_secret_hash ON devices(secret_hash);
 
             CREATE TABLE IF NOT EXISTS items (
                 id TEXT PRIMARY KEY,
@@ -189,7 +197,7 @@ impl Database {
 
     pub fn list_items(&self, limit: u32) -> Result<Vec<ItemRow>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             r#"SELECT id, direction, kind, device_id, text, file_path, file_name, mime, size, created_at
                FROM items ORDER BY created_at DESC LIMIT ?1"#,
         )?;
@@ -213,6 +221,61 @@ impl Database {
             items.push(r?);
         }
         Ok(items)
+    }
+
+    /// Lightweight history query for the WebView UI: caps text previews at 512 chars
+    /// so large 1 MB clipboard items never bloat JavaScript memory.
+    pub fn list_items_summary(&self, limit: u32) -> Result<Vec<ItemRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached(
+            r#"SELECT id, direction, kind, device_id,
+                      CASE WHEN text IS NOT NULL AND length(text) > 512 THEN substr(text, 1, 512) ELSE text END,
+                      file_path, file_name, mime, size, created_at
+               FROM items ORDER BY created_at DESC LIMIT ?1"#,
+        )?;
+        let rows = stmt.query_map([limit], |row| {
+            Ok(ItemRow {
+                id: row.get(0)?,
+                direction: row.get(1)?,
+                kind: row.get(2)?,
+                device_id: row.get(3)?,
+                text: row.get(4)?,
+                file_path: row.get(5)?,
+                file_name: row.get(6)?,
+                mime: row.get(7)?,
+                size: row.get(8)?,
+                created_at: row.get(9)?,
+            })
+        })?;
+
+        let mut items = Vec::new();
+        for r in rows {
+            items.push(r?);
+        }
+        Ok(items)
+    }
+
+    pub fn get_item_by_id(&self, id: &str) -> Result<Option<ItemRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached(
+            r#"SELECT id, direction, kind, device_id, text, file_path, file_name, mime, size, created_at
+               FROM items WHERE id = ?1 LIMIT 1"#,
+        )?;
+        let mut rows = stmt.query_map([id], |row| {
+            Ok(ItemRow {
+                id: row.get(0)?,
+                direction: row.get(1)?,
+                kind: row.get(2)?,
+                device_id: row.get(3)?,
+                text: row.get(4)?,
+                file_path: row.get(5)?,
+                file_name: row.get(6)?,
+                mime: row.get(7)?,
+                size: row.get(8)?,
+                created_at: row.get(9)?,
+            })
+        })?;
+        Ok(rows.next().transpose()?)
     }
 
     pub fn delete_item(&self, id: &str) -> Result<()> {

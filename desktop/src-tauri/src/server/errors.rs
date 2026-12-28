@@ -29,6 +29,18 @@ pub enum ApiError {
 
     #[error("Not found: {0}")]
     NotFound(String),
+
+    #[error("Conflict: {message}")]
+    Conflict {
+        message: String,
+        received_bytes: u64,
+    },
+
+    #[error("Insufficient storage: {0}")]
+    InsufficientStorage(String),
+
+    #[error("Range not satisfiable")]
+    RangeNotSatisfiable(u64),
 }
 
 #[derive(Serialize)]
@@ -44,6 +56,26 @@ struct ErrorDetail {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if let ApiError::Conflict { message, received_bytes } = self {
+            let body = serde_json::json!({
+                "error": {
+                    "code": "offset_mismatch",
+                    "message": message,
+                },
+                "received_bytes": received_bytes,
+            });
+            return (StatusCode::CONFLICT, Json(body)).into_response();
+        }
+        if let ApiError::RangeNotSatisfiable(total) = self {
+            let mut resp = (StatusCode::RANGE_NOT_SATISFIABLE, Json(ErrorBody {
+                error: ErrorDetail { code: "range_not_satisfiable", message: "Range not satisfiable".to_string() },
+            })).into_response();
+            if let Ok(val) = format!("bytes */{total}").parse() {
+                resp.headers_mut().insert(axum::http::header::CONTENT_RANGE, val);
+            }
+            return resp;
+        }
+
         let (status, code, message) = match self {
             ApiError::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized", "Unauthorized".to_string()),
             ApiError::InvalidToken => (StatusCode::UNAUTHORIZED, "invalid_token", "Invalid or expired token".to_string()),
@@ -53,6 +85,8 @@ impl IntoResponse for ApiError {
             ApiError::RateLimited => (StatusCode::TOO_MANY_REQUESTS, "rate_limited", "Rate limit exceeded".to_string()),
             ApiError::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, "internal", msg),
             ApiError::NotFound(msg) => (StatusCode::NOT_FOUND, "not_found", msg),
+            ApiError::InsufficientStorage(msg) => (StatusCode::INSUFFICIENT_STORAGE, "insufficient_storage", msg),
+            ApiError::Conflict { .. } | ApiError::RangeNotSatisfiable(_) => unreachable!(),
         };
 
         let body = Json(ErrorBody {

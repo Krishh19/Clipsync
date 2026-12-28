@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:receive_sharing_intent/receive_sharing_intent.dart';
 
-import '../../data/secure_store.dart';
+import '../../core/models.dart';
+import '../../data/app_services.dart';
 import '../../services/transfer_service.dart';
 
 class ShareReceiverScreen extends StatefulWidget {
@@ -29,22 +31,35 @@ class ShareReceiverScreen extends StatefulWidget {
 
 class _ShareReceiverScreenState extends State<ShareReceiverScreen> {
   late final TransferService _transferService;
+  StreamSubscription<List<TransferItem>>? _progressSub;
 
   late List<_ShareItem> _items;
   int _currentIndex = 0;
   double _currentProgress = 0.0;
+  int _currentSizeBytes = 0;
+  String? _activeTransferId;
   bool _isSuccess = false;
   String? _errorMessage;
   Timer? _closeTimer;
 
-  static const int maxFileSizeBytes = 50 * 1024 * 1024; // 50 MB limit
+  static const int maxFileSizeBytes = 400 * 1024 * 1024; // 400 MB limit
   static const int maxTextSizeBytes = 1024 * 1024; // 1 MB limit
 
   @override
   void initState() {
     super.initState();
-    _transferService =
-        widget.transferService ?? TransferService(secureStore: SecureStore());
+    _transferService = widget.transferService ?? AppServices.transferService;
+
+    _progressSub = _transferService.queueStream.listen((items) {
+      if (!mounted || _activeTransferId == null) return;
+      final match = items.where((e) => e.id == _activeTransferId).firstOrNull;
+      if (match != null) {
+        setState(() {
+          _currentProgress = match.progress;
+          _currentSizeBytes = match.size;
+        });
+      }
+    });
 
     _initItems();
     if (_items.isNotEmpty) {
@@ -76,6 +91,7 @@ class _ShareReceiverScreenState extends State<ShareReceiverScreen> {
 
   @override
   void dispose() {
+    _progressSub?.cancel();
     _closeTimer?.cancel();
     super.dispose();
   }
@@ -92,49 +108,69 @@ class _ShareReceiverScreenState extends State<ShareReceiverScreen> {
       final item = _items[i];
 
       setState(() {
-        _currentProgress = 0.1;
+        _currentProgress = 0.0;
+        _currentSizeBytes = 0;
       });
 
       try {
         if (item.type == SharedMediaType.text || item.type == SharedMediaType.url) {
-          // Check text limit (1 MB)
-          final bytes = item.path.length;
+          final bytes = utf8.encode(item.path).length;
           if (bytes > maxTextSizeBytes) {
             throw ArgumentError('Text exceeds 1 MB limit');
           }
           final kind = (item.path.startsWith('http://') || item.path.startsWith('https://'))
               ? 'link'
               : 'text';
-          await _transferService.sendText(item.path, kind: kind);
+          final queued = await _transferService.sendText(item.path, kind: kind);
+          _activeTransferId = queued.id;
+          // Only wait when using real queue processing (unit tests with custom mock services may override sendText directly)
+          if (widget.transferService == null) {
+            await _transferService.waitForItem(queued.id);
+          }
         } else {
-          // Check file limit (50 MB)
           final file = File(item.path);
-          if (!file.existsSync()) {
+          final stat = await file.stat();
+          if (stat.type == FileSystemEntityType.notFound) {
             throw FileSystemException('File not found', item.path);
           }
-          final size = file.lengthSync();
+          final size = stat.size;
           if (size > maxFileSizeBytes) {
             final mb = (size / (1024 * 1024)).toStringAsFixed(1);
-            throw ArgumentError('File "${item.name}" exceeds 50 MB limit ($mb MB)');
+            throw ArgumentError('File "${item.name}" exceeds 400 MB limit ($mb MB)');
           }
 
-          await _transferService.sendFile(file, fileName: item.name);
+          if (mounted) {
+            setState(() => _currentSizeBytes = size);
+          }
+
+          final queued = await _transferService.sendFile(file, fileName: item.name);
+          _activeTransferId = queued.id;
+          // Wait for the real chunked upload to finish before closing the dialog!
+          if (widget.transferService == null) {
+            await _transferService.waitForItem(queued.id);
+          }
         }
 
-        setState(() {
-          _currentProgress = 1.0;
-        });
+        if (mounted) {
+          setState(() {
+            _currentProgress = 1.0;
+          });
+        }
       } catch (e) {
         if (mounted) {
           setState(() {
-            _errorMessage = e.toString().replaceFirst('Exception: ', '').replaceFirst('Invalid argument(s): ', '');
+            _errorMessage = e
+                .toString()
+                .replaceFirst('Exception: ', '')
+                .replaceFirst('Invalid argument(s): ', '');
           });
         }
-        return; // Halt sequential transfer on error
+        return;
+      } finally {
+        _activeTransferId = null;
       }
     }
 
-    // All items sent successfully
     if (mounted) {
       setState(() {
         _isSuccess = true;
@@ -146,6 +182,13 @@ class _ShareReceiverScreenState extends State<ShareReceiverScreen> {
         }
       });
     }
+  }
+
+  void _cancelActive() {
+    if (_activeTransferId != null) {
+      _transferService.cancelTransfer(_activeTransferId!);
+    }
+    _handleClose();
   }
 
   void _handleClose() {
@@ -166,6 +209,8 @@ class _ShareReceiverScreenState extends State<ShareReceiverScreen> {
         _items.isNotEmpty && _currentIndex < _items.length
             ? _items[_currentIndex].name
             : 'Content';
+    final pct = (_currentProgress * 100).round();
+    final sentBytes = (_currentSizeBytes * _currentProgress).round();
 
     return Dialog(
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
@@ -225,11 +270,18 @@ class _ShareReceiverScreenState extends State<ShareReceiverScreen> {
                 style: const TextStyle(fontSize: 14, color: Colors.grey),
               ),
               const SizedBox(height: 16),
-              LinearProgressIndicator(value: _currentProgress),
-              const SizedBox(height: 12),
+              LinearProgressIndicator(value: _currentProgress > 0 ? _currentProgress : null),
+              const SizedBox(height: 10),
               Text(
-                'Streaming to paired PC...',
+                _currentSizeBytes > 0
+                    ? '${formatBytesCompact(sentBytes)} / ${formatBytesCompact(_currentSizeBytes)} ($pct%)'
+                    : 'Streaming to paired PC...',
                 style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
+              ),
+              const SizedBox(height: 12),
+              TextButton(
+                onPressed: _cancelActive,
+                child: const Text('Cancel'),
               ),
             ],
           ],

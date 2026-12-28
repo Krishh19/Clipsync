@@ -16,7 +16,7 @@ path = "src/bin/dev_server.rs"
 
 [lib]
 name = "clipsync_desktop_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -24,6 +24,7 @@ tauri-build = { version = "2", features = [] }
 [features]
 default = []
 dev_plain_http = []
+custom-protocol = ["tauri/custom-protocol"]
 
 [dev-dependencies]
 reqwest = { version = "0.12", features = ["stream", "json"] }
@@ -48,6 +49,7 @@ arboard = "3"
 clipboard-win = "5"
 rusqlite = { version = "0.32", features = ["bundled"] }
 mdns-sd = "0.13"
+if-addrs = "0.13"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tracing-appender = "0.2"
@@ -63,3 +65,14 @@ open = "5.4"
 rfd = "0.15"
 tauri-plugin-single-instance = "2"
 tauri-plugin-global-shortcut = "2"
+
+[profile.dev]
+debug = "line-tables-only"
+incremental = true
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

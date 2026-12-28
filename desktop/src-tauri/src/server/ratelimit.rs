@@ -19,15 +19,36 @@ impl RateLimiter {
     pub fn is_private_ip(ip: &IpAddr) -> bool {
         match ip {
             IpAddr::V4(v4) => {
+                let o = v4.octets();
+                let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64; // 100.64.0.0/10 (Tailscale/mesh VPNs)
                 v4.is_loopback()
                     || v4.is_private()
                     || v4.is_link_local()
+                    || is_cgnat
             }
             IpAddr::V6(v6) => {
+                if let Some(mapped) = v6.to_ipv4_mapped() {
+                    return Self::is_private_ip(&IpAddr::V4(mapped));
+                }
                 v6.is_loopback()
                     || ((v6.segments()[0] & 0xffc0) == 0xfe80) // fe80::/10 (link-local)
-                    || ((v6.segments()[0] & 0xfe00) == 0xfc00) // fc00::/7 (unique local)
+                    || ((v6.segments()[0] & 0xfe00) == 0xfc00) // fc00::/7 (unique local / VPN IPv6)
             }
+        }
+    }
+
+    pub fn prune_stale(&self) {
+        let window = Duration::from_secs(60);
+        {
+            let mut map = self.pair_attempts.lock().unwrap();
+            map.retain(|_, ts| {
+                ts.retain(|t| t.elapsed() < window);
+                !ts.is_empty()
+            });
+        }
+        {
+            let mut map = self.failed_auths.lock().unwrap();
+            map.retain(|_, (_, t)| t.elapsed() < window);
         }
     }
 
@@ -94,6 +115,10 @@ mod tests {
         assert!(RateLimiter::is_private_ip(&IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1))));
         assert!(RateLimiter::is_private_ip(&IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50))));
         assert!(RateLimiter::is_private_ip(&IpAddr::V4(Ipv4Addr::new(169, 254, 1, 1))));
+        // Mesh VPN CGNAT 100.64.0.0/10 (Tailscale, Headscale, ZeroTier, NetBird)
+        assert!(RateLimiter::is_private_ip(&IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))));
+        assert!(RateLimiter::is_private_ip(&IpAddr::V4(Ipv4Addr::new(100, 100, 42, 7))));
+        assert!(!RateLimiter::is_private_ip(&IpAddr::V4(Ipv4Addr::new(100, 128, 0, 1))));
 
         // Public IPv4 (should be rejected)
         assert!(!RateLimiter::is_private_ip(&IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));

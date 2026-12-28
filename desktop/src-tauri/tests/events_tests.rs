@@ -106,7 +106,23 @@ async fn test_file_offer_and_download() {
     let root_bytes = res_root.bytes().await.unwrap();
     assert_eq!(root_bytes.as_ref(), content);
 
-    // 3. Unknown file offer should return 404
+    // 3. Range download (resumable 400 MB transfers)
+    let res_range = client
+        .get(format!("http://127.0.0.1:{}/api/v1/files/{}", port, offer_id))
+        .header("Authorization", "Bearer dev-token-clipsync")
+        .header("Range", "bytes=0-8")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res_range.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        res_range.headers().get("content-range").unwrap().to_str().unwrap(),
+        format!("bytes 0-8/{}", content.len())
+    );
+    let partial_bytes = res_range.bytes().await.unwrap();
+    assert_eq!(partial_bytes.as_ref(), &content[..9]);
+
+    // 4. Unknown file offer should return 404
     let res_404 = client
         .get(format!("http://127.0.0.1:{}/files/non-existent-id", port))
         .header("Authorization", "Bearer dev-token-clipsync")

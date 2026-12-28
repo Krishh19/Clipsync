@@ -149,14 +149,14 @@ void main() {
       expect(mockService.sentTexts[2], equals('https://clipsync.app'));
     });
 
-    testWidgets('rejects file > 50 MB with error message and Retry/Close buttons', (tester) async {
+    testWidgets('rejects file > 400 MB with error message and Retry/Close buttons', (tester) async {
       final mockService = _MockTransferService();
       final tempDir = Directory.systemTemp.createTempSync('clipsync_m3_test_');
       final largeFile = File('${tempDir.path}/huge_video.mp4');
 
-      // Create a 51 MB file instantly via truncateSync
+      // Create a 401 MB sparse file instantly via truncateSync
       final raf = largeFile.openSync(mode: FileMode.write);
-      raf.truncateSync(51 * 1024 * 1024);
+      raf.truncateSync(401 * 1024 * 1024);
       raf.closeSync();
 
       final sharedFiles = [
@@ -174,12 +174,15 @@ void main() {
         ),
       );
 
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 100));
+      // Allow real async File.stat() to complete in testWidgets FakeAsync zone
+      for (int i = 0; i < 10 && find.byIcon(Icons.error).evaluate().isEmpty; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+        await tester.pump();
+      }
 
-      // Must display error icon, 50 MB rejection message, and buttons
+      // Must display error icon, 400 MB rejection message, and buttons
       expect(find.byIcon(Icons.error), findsOneWidget);
-      expect(find.textContaining('exceeds 50 MB limit'), findsOneWidget);
+      expect(find.textContaining('exceeds 400 MB limit'), findsOneWidget);
       expect(find.text('Retry'), findsOneWidget);
       expect(find.text('Close'), findsOneWidget);
 

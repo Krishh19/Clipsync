@@ -21,6 +21,23 @@ impl ClipboardWatcher {
     where
         F: Fn(String) + Send + Sync + 'static,
     {
+        self.start_gated(
+            last_written,
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+            on_text_changed,
+        );
+    }
+
+    pub fn start_gated<F>(
+        &self,
+        last_written: Arc<Mutex<Option<Vec<u8>>>>,
+        auto_send_enabled: Arc<AtomicBool>,
+        is_paused: Arc<AtomicBool>,
+        on_text_changed: F,
+    ) where
+        F: Fn(String) + Send + Sync + 'static,
+    {
         if self.running.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -31,8 +48,16 @@ impl ClipboardWatcher {
             info!("Clipboard watcher thread started");
             let mut last_seq = get_clipboard_sequence();
 
-            while running.load(Ordering::SeqCst) {
-                thread::sleep(Duration::from_millis(250));
+            while running.load(Ordering::Relaxed) {
+                let active = auto_send_enabled.load(Ordering::Relaxed)
+                    && !is_paused.load(Ordering::Relaxed);
+                thread::sleep(Duration::from_millis(if active { 350 } else { 750 }));
+
+                // Skip opening clipboard or hashing entirely when auto-send is disabled or paused
+                if !active {
+                    last_seq = get_clipboard_sequence();
+                    continue;
+                }
 
                 let current_seq = get_clipboard_sequence();
                 if current_seq == last_seq {
@@ -48,6 +73,9 @@ impl ClipboardWatcher {
 
                 if let Ok(mut cb) = Clipboard::new() {
                     if let Ok(text) = cb.get_text() {
+                        if text.is_empty() || text.len() > 1024 * 1024 {
+                            continue;
+                        }
                         let mut hasher = Sha256::new();
                         hasher.update(text.as_bytes());
                         let hash = hasher.finalize().to_vec();

@@ -16,12 +16,15 @@ impl HotkeyManager {
 /// Reads current clipboard text and pushes it to all connected phones via WebSocket.
 /// Updates `last_written_clipboard` with the SHA-256 hash to prevent echo loops.
 pub async fn send_clipboard_to_connected_phones(state: Arc<AppState>) -> bool {
-    let text = match arboard::Clipboard::new() {
-        Ok(mut clip) => match clip.get_text() {
-            Ok(t) if !t.is_empty() => t,
-            _ => return false,
-        },
-        Err(_) => return false,
+    let text = match tokio::task::spawn_blocking(|| {
+        arboard::Clipboard::new()
+            .ok()
+            .and_then(|mut clip| clip.get_text().ok())
+    })
+    .await
+    {
+        Ok(Some(t)) if !t.is_empty() => t,
+        _ => return false,
     };
 
     // Calculate SHA-256 hash and record in last_written to prevent echo loops
@@ -48,6 +51,7 @@ pub async fn send_clipboard_to_connected_phones(state: Arc<AppState>) -> bool {
 
     state.broadcast_ws_message(msg).await;
 
+    let size = text.len() as i64;
     let item = ItemRow {
         id,
         direction: "out".to_string(),
@@ -57,10 +61,11 @@ pub async fn send_clipboard_to_connected_phones(state: Arc<AppState>) -> bool {
         file_path: None,
         file_name: None,
         mime: Some("text/plain".to_string()),
-        size: None,
+        size: Some(size),
         created_at: now,
     };
     let _ = state.database.insert_item(&item);
+    state.emit_history_changed();
     info!("Successfully sent clipboard text to connected phones via hotkey/action");
 
     true

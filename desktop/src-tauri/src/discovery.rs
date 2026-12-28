@@ -38,6 +38,10 @@ impl MdnsDiscovery {
         properties.insert("name".to_string(), device_name.to_string());
         properties.insert("v".to_string(), "1".to_string());
         properties.insert("fp".to_string(), fp_prefix.to_string());
+        let hosts_csv = crate::network::candidate_hosts(None).join(",");
+        if !hosts_csv.is_empty() && hosts_csv.len() <= 200 {
+            properties.insert("hosts".to_string(), hosts_csv);
+        }
 
         let host_name = format!("{}.local.", &instance_name);
         let my_service = ServiceInfo::new(

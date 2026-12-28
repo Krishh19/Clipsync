@@ -1,7 +1,9 @@
+import 'dart:async';
 import 'package:dio/dio.dart';
 
 import '../core/api_client.dart';
-import '../core/pairing_models.dart';
+import '../core/models.dart';
+import '../core/pinned_client.dart';
 import '../data/secure_store.dart';
 
 class PairingService {
@@ -18,26 +20,46 @@ class PairingService {
     this.clientFactory,
   });
 
-  /// Executes the 4-step pairing handshake per docs/SPEC.md Section 7, 8 & 10:
-  /// 1. Pinned TLS connection to GET /info with certificate fingerprint pinning.
-  /// 2. Verify server device_id matches QR payload.
-  /// 3. POST /pair with token, selfDeviceId, deviceName, platform.
-  /// 4. Store long-lived device secret and PC info in SecureStorage.
+  /// Races all advertised hosts (LAN, VPN/Tailscale, custom DNS) in parallel,
+  /// picks the first reachable endpoint matching the pinned certificate fingerprint,
+  /// completes the one-time token pairing exchange, and persists all alternate hosts.
   Future<PairResult> pairWithPayload(
     PairQrPayload payload, {
     String phoneName = 'Android Phone',
   }) async {
+    final candidates = payload.allHosts;
     try {
-      final client = _createClient(
-        host: payload.host,
-        port: payload.port,
-        fingerprint: payload.fingerprint,
-      );
+      String selectedHost = payload.host;
+      ApiClient client;
+      ServerInfo info;
 
-      // Step 1: Probe /info with certificate pinning
-      final info = await client.getInfo();
+      if (candidates.length > 1) {
+        final winner = await _racePairingHosts(
+          candidates: candidates,
+          port: payload.port,
+          fingerprint: payload.fingerprint,
+          expectedDeviceId: payload.serverDeviceId,
+        );
+        if (winner == null) {
+          return PairResult.failure(
+            'Cannot reach PC on any advertised address (${candidates.join(', ')}):${payload.port}.\n'
+            '• Same Wi-Fi or shared Tailscale/WireGuard VPN required\n'
+            '• Check Windows Firewall allows TCP ${payload.port}',
+          );
+        }
+        selectedHost = winner.$1;
+        client = winner.$2;
+        info = winner.$3;
+      } else {
+        client = _createClient(
+          host: payload.host,
+          port: payload.port,
+          fingerprint: payload.fingerprint,
+        );
+        info = await client.getInfo();
+      }
 
-      // Step 2: Verify server device ID if provided in payload
+      // Verify server device ID if provided in payload
       if (payload.serverDeviceId.isNotEmpty &&
           info.deviceId.isNotEmpty &&
           info.deviceId != payload.serverDeviceId) {
@@ -46,10 +68,10 @@ class PairingService {
         );
       }
 
-      // Step 3: Get or create self device ID
+      // Get or create self device ID
       final selfId = await secureStore.getOrCreateSelfDeviceId();
 
-      // Step 4: POST /pair exchanging one-time token for device secret
+      // POST /pair exchanging one-time token for device secret
       final pairResponse = await client.pair(
         token: payload.token,
         deviceId: selfId,
@@ -69,14 +91,21 @@ class PairingService {
           ? pairResponse.serverDeviceId
           : (info.deviceId.isNotEmpty ? info.deviceId : payload.serverDeviceId);
 
-      // Step 5: Securely save credentials
+      // Persist winning host + all alternate LAN/VPN/custom hosts
+      final mergedAlternates = <String>{
+        selectedHost,
+        ...candidates,
+        ...info.hosts,
+      }.toList();
+
       await secureStore.savePairedPc(
         pcDeviceId: serverDeviceId,
         pcName: serverName,
-        pcHost: payload.host,
+        pcHost: selectedHost,
         pcPort: payload.port,
         pcFingerprint: payload.fingerprint,
         pcSecret: pairResponse.deviceSecret,
+        alternateHosts: mergedAlternates,
       );
 
       return PairResult.success(
@@ -99,21 +128,20 @@ class PairingService {
         final errStr = '${e.message ?? ''} ${e.error ?? ''}';
         if (errStr.contains('No route to host') || errStr.contains('errno = 113')) {
           return PairResult.failure(
-            'Cannot reach PC at ${payload.host}:${payload.port} (No route to host).\n'
-            '• Ensure Phone & PC are on the same Wi-Fi (no Guest Wi-Fi / AP isolation)\n'
-            '• Set Windows Wi-Fi to Private or allow ClipSync in Windows Firewall\n'
-            '• Disable any active VPN on phone or PC',
+            'Cannot reach PC at ${candidates.join(', ')}:${payload.port} (No route to host).\n'
+            '• Ensure Phone & PC share the same Wi-Fi or mesh VPN (Tailscale/WireGuard)\n'
+            '• Set Windows Wi-Fi to Private or allow ClipSync in Windows Firewall',
           );
         }
         if (e.type == DioExceptionType.connectionTimeout || errStr.contains('timed out')) {
           return PairResult.failure(
-            'Connection timed out to ${payload.host}:${payload.port}. '
+            'Connection timed out to ${candidates.join(', ')}:${payload.port}. '
             'Check that Windows Firewall allows TCP port ${payload.port}.',
           );
         }
         if (errStr.contains('Connection refused')) {
           return PairResult.failure(
-            'Connection refused at ${payload.host}:${payload.port}. '
+            'Connection refused at ${candidates.join(', ')}:${payload.port}. '
             'Make sure ClipSync Desktop is running.',
           );
         }
@@ -122,7 +150,55 @@ class PairingService {
     }
   }
 
-  /// Unpairs the phone: sends DELETE /pair to PC and clears local credentials
+  Future<(String, ApiClient, ServerInfo)?> _racePairingHosts({
+    required List<String> candidates,
+    required int port,
+    required String fingerprint,
+    required String expectedDeviceId,
+  }) async {
+    final completer = Completer<(String, ApiClient, ServerInfo)?>();
+    int remaining = candidates.length;
+
+    final timer = Timer(const Duration(seconds: 6), () {
+      if (!completer.isCompleted) {
+        completer.complete(null);
+      }
+    });
+
+    for (final host in candidates) {
+      () async {
+        try {
+          final client = _createClient(
+            host: host,
+            port: port,
+            fingerprint: fingerprint,
+          );
+          final info = await client.getInfo().timeout(const Duration(seconds: 5));
+          if (!completer.isCompleted) {
+            if (expectedDeviceId.isNotEmpty &&
+                info.deviceId.isNotEmpty &&
+                info.deviceId != expectedDeviceId) {
+              // Keep checking other candidates, though return mismatch if none match
+              return;
+            }
+            timer.cancel();
+            completer.complete((host, client, info));
+          }
+        } catch (_) {
+        } finally {
+          remaining--;
+          if (remaining == 0 && !completer.isCompleted) {
+            timer.cancel();
+            completer.complete(null);
+          }
+        }
+      }();
+    }
+
+    return completer.future;
+  }
+
+  /// Unpairs the phone: sends DELETE /pair to PC, drops cached TLS pools, and clears credentials
   Future<void> unpair() async {
     try {
       final host = await secureStore.getPcHost();
@@ -142,6 +218,7 @@ class PairingService {
     } catch (_) {
       // Best-effort remote unpair
     } finally {
+      PinnedClient.clearCache();
       await secureStore.clearPairedPc();
     }
   }

@@ -7,18 +7,41 @@ class ServerInfo {
   final String name;
   final String deviceId;
   final int protocol;
+  final List<String> hosts;
+  final int maxFileSizeMb;
+  final List<String> capabilities;
 
   const ServerInfo({
     required this.name,
     required this.deviceId,
     required this.protocol,
+    this.hosts = const [],
+    this.maxFileSizeMb = 400,
+    this.capabilities = const [],
   });
 
+  bool get supportsChunkedUpload => capabilities.contains('chunked_upload_v1');
+  bool get supportsRangeDownload => capabilities.contains('range_download_v1');
+
   factory ServerInfo.fromJson(Map<String, dynamic> json) {
+    final rawHosts = json['hosts'];
+    final hosts = rawHosts is List
+        ? rawHosts
+            .map((e) => e.toString().trim())
+            .where((e) => e.isNotEmpty)
+            .toList()
+        : const <String>[];
+    final rawCaps = json['capabilities'];
+    final caps = rawCaps is List
+        ? rawCaps.map((e) => e.toString()).toList()
+        : const <String>[];
     return ServerInfo(
       name: json['name'] as String? ?? '',
       deviceId: json['device_id'] as String? ?? '',
       protocol: json['protocol'] as int? ?? 1,
+      hosts: hosts,
+      maxFileSizeMb: (json['max_file_size_mb'] as num?)?.toInt() ?? 400,
+      capabilities: caps,
     );
   }
 
@@ -26,6 +49,9 @@ class ServerInfo {
         'name': name,
         'device_id': deviceId,
         'protocol': protocol,
+        if (hosts.isNotEmpty) 'hosts': hosts,
+        'max_file_size_mb': maxFileSizeMb,
+        if (capabilities.isNotEmpty) 'capabilities': capabilities,
       };
 }
 

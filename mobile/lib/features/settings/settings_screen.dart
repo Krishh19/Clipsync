@@ -1,6 +1,9 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:permission_handler/permission_handler.dart';
 
+import '../../core/pinned_client.dart';
+import '../../core/resolver.dart';
+import '../../data/app_services.dart';
 import '../../data/secure_store.dart';
 import '../../services/foreground_service.dart';
 
@@ -15,19 +18,28 @@ class SettingsScreen extends StatefulWidget {
 
 class _SettingsScreenState extends State<SettingsScreen> {
   late final SecureStore _secureStore;
+  final TextEditingController _customHostController = TextEditingController();
   bool _foregroundServiceEnabled = false;
   PermissionStatus _notificationStatus = PermissionStatus.denied;
   String? _pairedPcName;
   String? _pairedPcHost;
+  List<String> _alternateHosts = const [];
   int? _pairedPcPort;
   bool _isPaired = false;
+  bool _isTestingRoute = false;
 
   @override
   void initState() {
     super.initState();
-    _secureStore = widget.secureStore ?? SecureStore();
+    _secureStore = widget.secureStore ?? AppServices.secureStore;
     _checkPermissions();
     _loadPairedPc();
+  }
+
+  @override
+  void dispose() {
+    _customHostController.dispose();
+    super.dispose();
   }
 
   Future<void> _loadPairedPc() async {
@@ -35,16 +47,54 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final name = await _secureStore.getPcName();
     final host = await _secureStore.getPcHost();
     final port = await _secureStore.getPcPort();
+    final customHost = await _secureStore.getCustomHost();
+    final altHosts = await _secureStore.getAlternateHosts();
     final fgsRunning = await ForegroundServiceController.isRunning();
 
     if (mounted) {
+      _customHostController.text = customHost ?? '';
       setState(() {
         _isPaired = paired;
         _pairedPcName = name;
         _pairedPcHost = host;
         _pairedPcPort = port;
+        _alternateHosts = altHosts;
         _foregroundServiceEnabled = fgsRunning;
       });
+    }
+  }
+
+  Future<void> _saveCustomHostAndReconnect() async {
+    setState(() => _isTestingRoute = true);
+    try {
+      final host = _customHostController.text.trim();
+      await _secureStore.setCustomHost(host.isEmpty ? null : host);
+      PinnedClient.clearCache();
+
+      final targetId = await _secureStore.getPcDeviceId();
+      final fp = await _secureStore.getPcFingerprint();
+      if (targetId != null && fp != null && fp != 'dev') {
+        final hit = await PcResolver.resolvePc(
+          targetDeviceId: targetId,
+          fingerprint: fp,
+          secureStore: _secureStore,
+        );
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                hit != null
+                    ? 'Connected via ${hit.host}:${hit.port}!'
+                    : 'Saved. PC not currently reachable on saved routes.',
+              ),
+              backgroundColor: hit != null ? Colors.green : Colors.orange,
+            ),
+          );
+        }
+      }
+      await _loadPairedPc();
+    } finally {
+      if (mounted) setState(() => _isTestingRoute = false);
     }
   }
 
@@ -80,6 +130,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
 
     if (confirmed == true) {
+      PinnedClient.clearCache();
       await _secureStore.clearPairedPc();
       await ForegroundServiceController.stopService();
       await _loadPairedPc();
@@ -111,12 +162,52 @@ class _SettingsScreenState extends State<SettingsScreen> {
               color: _isPaired ? Colors.green : Colors.grey,
             ),
           ),
-          if (_isPaired)
+          if (_isPaired) ...[
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  TextField(
+                    controller: _customHostController,
+                    decoration: const InputDecoration(
+                      labelText: 'Custom Host / VPN / MagicDNS (Optional)',
+                      hintText: 'e.g. my-pc.tailnet.ts.net or 100.64.x.x',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  if (_alternateHosts.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: Text(
+                        'Known routes: ${_alternateHosts.join(', ')}',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: Theme.of(context).colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                  FilledButton.tonalIcon(
+                    onPressed: _isTestingRoute ? null : _saveCustomHostAndReconnect,
+                    icon: _isTestingRoute
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.network_check),
+                    label: const Text('Save & Test Connection'),
+                  ),
+                ],
+              ),
+            ),
             ListTile(
               title: const Text('Unpair PC', style: TextStyle(color: Colors.red)),
               leading: const Icon(Icons.link_off, color: Colors.red),
               onTap: _confirmUnpair,
             ),
+          ],
           const Divider(),
           SwitchListTile(
             title: const Text('Run Background Service'),

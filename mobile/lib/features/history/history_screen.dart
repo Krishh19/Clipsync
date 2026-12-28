@@ -3,6 +3,7 @@ import 'package:drift/drift.dart' show OrderingTerm;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../data/app_services.dart';
 import '../../data/db.dart';
 import '../media/photo_viewer_screen.dart';
 import '../media/text_detail_sheet.dart';
@@ -27,7 +28,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
   @override
   void initState() {
     super.initState();
-    _db = widget.database ?? AppDatabase();
+    _db = widget.database ?? AppServices.database;
     _loadHistory();
   }
 
@@ -124,13 +125,15 @@ class _HistoryScreenState extends State<HistoryScreen> {
   }
 
   Widget _buildLeadingThumbnail(Transfer item) {
-    if (item.kind == 'image' && item.filePath != null && File(item.filePath!).existsSync()) {
+    if (item.kind == 'image' && item.filePath != null) {
       return ClipRRect(
         borderRadius: BorderRadius.circular(8),
         child: Image.file(
           File(item.filePath!),
           width: 44,
           height: 44,
+          cacheWidth: 132,
+          cacheHeight: 132,
           fit: BoxFit.cover,
           errorBuilder: (context, error, stackTrace) => _buildFallbackAvatar(item),
         ),
@@ -161,7 +164,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
   }
 
   List<Transfer> get _filteredItems {
-    return _items.filter((item) {
+    return _items.where((item) {
       // Type filter
       if (_selectedFilter != 'all') {
         if (_selectedFilter == 'file' && (item.kind == 'file' || item.kind == 'video')) {
@@ -279,7 +282,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
                                 style: const TextStyle(fontWeight: FontWeight.w500),
                               ),
                               subtitle: Text(
-                                '${isIncoming ? '← From PC' : '→ To PC'} • $dateStr',
+                                '${isIncoming ? '← From PC' : '→ To PC'} • ${formatBytesCompact(item.size)} • $dateStr',
                                 style: TextStyle(
                                   fontSize: 12,
                                   color: Theme.of(context).colorScheme.onSurfaceVariant,
@@ -357,8 +360,4 @@ class _HistoryScreenState extends State<HistoryScreen> {
       ),
     );
   }
-}
-
-extension _IterableFilter<T> on Iterable<T> {
-  Iterable<T> filter(bool Function(T element) test) => where(test);
 }
